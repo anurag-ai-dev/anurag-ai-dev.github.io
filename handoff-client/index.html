@@ -300,7 +300,7 @@
     <div class="login-sub">Enter your credentials to start a subsidy chatbot session</div>
     <input type="text" id="login-server" placeholder="Server URL" value="https://ai.dev.biz-japan.com/" />
     <input type="text" id="login-key" placeholder="X-Shared-Key" value="base64:MtHJaOCsLvDvayp6S7SYp4ErE0czDQT+cO9cG0OeE+w=" />
-    <input type="text" id="login-pat" placeholder="Agent Sanctum PAT (1|abc123…)" style="font-family:monospace;" />
+    <input type="text" id="login-pat" placeholder="User Sanctum PAT (1|abc123…)" style="font-family:monospace;" />
     <input type="text" id="login-chatbot-id" placeholder="Chatbot ID (UUID)" value="330a2c64-9904-49d6-b836-c653f90d3675"
            onkeydown="if(event.key==='Enter') doLogin()" style="font-family:monospace;" />
     <button class="login-btn" onclick="doLogin()">Start Chat</button>
@@ -314,7 +314,9 @@
   <label>Key</label>
   <input type="text" name="key" placeholder="X-Shared-Key" value="base64:MtHJaOCsLvDvayp6S7SYp4ErE0czDQT+cO9cG0OeE+w=" />
   <label>PAT</label>
-  <input type="text" name="pat" placeholder="1|abc123… (agent Sanctum PAT)" style="font-family:monospace;" />
+  <input type="text" name="pat" placeholder="1|abc123… (user Sanctum PAT)" style="font-family:monospace;" />
+  <label>Agent PAT</label>
+  <input type="text" name="agent_pat" placeholder="1|abc123… (agent Sanctum PAT)" style="font-family:monospace;" />
   <div id="user-chip" style="display:none;"></div>
   <span style="color:#52525b; font-size:12px; margin-left:4px;">serve via HTTP, not file://</span>
 </div>
@@ -502,7 +504,7 @@
     const uuidRe   = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (!server) { errMsg('Server URL is required.'); return; }
     if (!key) { errMsg('API key is required.'); return; }
-    if (!pat) { errMsg('Agent PAT is required — the socket handshake validates it.'); return; }
+    if (!pat) { errMsg('User PAT is required — the socket handshake validates it.'); return; }
     if (!botId || !uuidRe.test(botId)) { errMsg('Enter a valid chatbot UUID.'); return; }
 
     // Sync into the config bar so all subsequent calls use these values
@@ -901,7 +903,7 @@
 
     agentSocket = io(cfg('server'), {
       transports: ['websocket'],
-      auth: { token: cfg('pat') },
+      auth: { token: cfg('agent_pat') },
     });
 
     agentSocket.on('connect', () => {
@@ -966,7 +968,7 @@
 
   function agentAccept() {
     if (!pendingAssign) return;
-    const token = cfg('pat');
+    const token = cfg('agent_pat');
     if (!token) { alert('Enter the agent PAT in the config bar first.'); return; }
     document.getElementById('a-accept-btn').disabled = true;
     const { sessionId: sid } = pendingAssign;
