@@ -290,6 +290,9 @@
     .conf-medium { background: rgba(245,158,11,0.15);  color: #f59e0b; }
     .conf-low    { background: rgba(239,68,68,0.15);   color: #ef4444; }
     .conf-score  { font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+    .entry-form  { display: flex; flex-direction: column; gap: 6px; min-width: 260px; }
+    .entry-form label { font-size: 12px; color: var(--text-muted); }
+    .ef-error    { font-size: 11px; color: var(--color-danger); }
   </style>
 </head>
 <body>
@@ -300,7 +303,7 @@
     <div class="login-sub">Enter your credentials to start a subsidy chatbot session</div>
     <input type="text" id="login-server" placeholder="Server URL" value="https://ai.dev.biz-japan.com/" />
     <input type="text" id="login-key" placeholder="X-Shared-Key" value="base64:MtHJaOCsLvDvayp6S7SYp4ErE0czDQT+cO9cG0OeE+w=" />
-    <input type="text" id="login-pat" placeholder="User Sanctum PAT (1|abc123…)" style="font-family:monospace;" />
+    <input type="text" id="login-pat" placeholder="User Sanctum PAT (optional — blank = guest with entry form)" style="font-family:monospace;" />
     <input type="text" id="login-chatbot-id" placeholder="Chatbot ID (UUID)" value="330a2c64-9904-49d6-b836-c653f90d3675"
            onkeydown="if(event.key==='Enter') doLogin()" style="font-family:monospace;" />
     <button class="login-btn" onclick="doLogin()">Start Chat</button>
@@ -487,6 +490,9 @@
   let availableAgents = [];
   let lastHandoffs    = [];
   let streamingBubble = null;   // in-progress streaming message element
+  let guestToken      = null;   // a guest (no PAT) rejoins its session with this
+  let entryFormCard   = null;   // the open entry form while a guest fills it in
+  let entrySubmitted  = null;   // fields sent, awaiting the server's ack
 
   // ── LOGIN ────────────────────────────────────────────────────────────────────
 
@@ -504,7 +510,6 @@
     const uuidRe   = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (!server) { errMsg('Server URL is required.'); return; }
     if (!key) { errMsg('API key is required.'); return; }
-    if (!pat) { errMsg('User PAT is required — the socket handshake validates it.'); return; }
     if (!botId || !uuidRe.test(botId)) { errMsg('Enter a valid chatbot UUID.'); return; }
 
     // Sync into the config bar so all subsequent calls use these values
@@ -513,6 +518,7 @@
     document.querySelector('#config input[name="pat"]').value = pat;
     chatbotId = botId;
     sessionId = null;   // join_chatbot_session creates it and returns it
+    guestToken = null;
     errMsg('');
 
     document.getElementById('login-screen').style.display = 'none';
@@ -544,7 +550,8 @@
     const socket = io(cfg('server'), {
       transports: ['websocket'],
       reconnection: false,
-      auth: { token: cfg('pat') },
+      // Guests must omit the token key entirely: the server rejects an empty one
+      auth: cfg('pat') ? { token: cfg('pat') } : {},
     });
     userSocket = socket;
 
@@ -555,6 +562,7 @@
       // chatbot_id is always required; session_id only on rejoin
       const payload = { chatbot_id: chatbotId };
       if (sessionId) payload.session_id = sessionId;
+      if (guestToken) payload.guest_token = guestToken;
       socket.emit('join_chatbot_session', payload);
     });
 
@@ -572,6 +580,7 @@
     socket.on('chatbot_session_joined', (d) => {
       const isFirstJoin = !sessionId;
       sessionId = d.session_id;   // server-created on first join; every later event needs it
+      if (d.guest_token) guestToken = d.guest_token;
       document.getElementById('user-chip').textContent = sessionId.slice(0, 8) + '…';
       document.getElementById('user-chip').style.display = 'block';
       document.getElementById('u-send-btn').disabled = false;
@@ -579,6 +588,7 @@
       document.getElementById('u-end-btn').disabled = false;
       sysMsg('u-chat', `Connected${d.created ? ' (new session)' : ''}. How can we help?`);
 
+      if (isFirstJoin && !cfg('pat')) showEntryForm();
       if (isFirstJoin) {
         voiceConnect().catch(e => {
           setVoiceStatus(`voice unavailable: ${e.message}`);
@@ -602,7 +612,23 @@
       chat.scrollTop = chat.scrollHeight;
     });
 
+    socket.on('entry_form_invalid', (d) => {
+      if (!entryFormCard) return;
+      entrySubmitted = null;
+      for (const [field, code] of Object.entries(d.errors)) {
+        const text = ENTRY_ERRORS[code] || code;
+        const el = entryFormCard.querySelector(`[data-error-for="${CSS.escape(field)}"]`);
+        if (el) el.textContent = text;
+        else sysMsg('u-chat', `<span style="color:var(--color-danger);">${esc(field)}: ${esc(text)}</span>`);
+      }
+    });
+
     socket.on('chatbot_response', (d) => {
+      if (entrySubmitted && entryFormCard) {
+        entryFormCard.remove();
+        entryFormCard = null;
+        entrySubmitted = null;
+      }
       if (voiceTurnInProgress) { voiceTurnInProgress = false; return; }
       const chat = document.getElementById('u-chat');
       let cmText;
@@ -740,6 +766,53 @@
     userSocket.emit('chatbot_message', { session_id: sessionId, message });
     addChat('u-chat', 'user-out', 'You', message);
     document.getElementById('u-message').value = '';
+  }
+
+  // ── ENTRY FORM (guests only) ─────────────────────────────────────────────────
+
+  const ENTRY_ERRORS = {
+    required: 'This field is required.',
+    invalid:  'Please check the format.',
+    unknown:  'Not a field of this form.',
+  };
+
+  async function showEntryForm() {
+    try {
+      const res = await fetch(`${cfg('server')}/api/widget/config`, {
+        headers: { 'X-Shared-Key': cfg('key'), 'chatbot-id': chatbotId },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const { entry_form } = await res.json();
+      if (entry_form && entry_form.enabled && entry_form.forms.length) renderEntryForm(entry_form.forms);
+    } catch (e) {
+      sysMsg('u-chat', `<span style="color:var(--color-danger);">entry form config failed: ${esc(e.message)}</span>`);
+    }
+  }
+
+  // No client-side checks on purpose: the server's per-field validation is what's under test.
+  function renderEntryForm(fields) {
+    const chat = document.getElementById('u-chat');
+    entryFormCard = document.createElement('div');
+    entryFormCard.className = 'chat-msg bot';
+    entryFormCard.innerHTML =
+      `<div class="cm-meta">Entry form · ${ts()}</div>` +
+      `<form class="cm-text entry-form" novalidate onsubmit="submitEntryForm(event)">` +
+      fields.map(f => `
+        <label>${esc(f.field_label || f.field_name)}${f.is_required ? ' *' : ''}</label>
+        <input type="text" name="${esc(f.field_name)}" placeholder="${esc(f.placeholder_text || '')}" />
+        <div class="ef-error" data-error-for="${esc(f.field_name)}"></div>`).join('') +
+      `<button type="submit" class="btn-user">Submit</button></form>`;
+    chat.appendChild(entryFormCard);
+    chat.scrollTop = chat.scrollHeight;
+  }
+
+  function submitEntryForm(e) {
+    e.preventDefault();
+    if (!userSocket || !sessionId) return;
+    entryFormCard.querySelectorAll('.ef-error').forEach(el => { el.textContent = ''; });
+    entrySubmitted = Object.fromEntries(new FormData(e.target));
+    streamingBubble = null;
+    userSocket.emit('chatbot_message', { session_id: sessionId, entry_form: entrySubmitted });
   }
 
   function userRequestHandoff() {
